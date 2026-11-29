@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from scripts.navigation.render import _draw_map, map_layers, render
+from scripts.navigation.render import _draw_map, age_map, map_layers, render
 
 
 def fixture(accepted=True):
@@ -33,6 +33,53 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(image.getpixel((15, 15)), 146)
         self.assertEqual(image.getpixel((25, 15)), 219)
 
+    def test_age_map_encodes_plan_and_quarter_days(self):
+        floor = np.ones((30, 40), dtype=np.uint8)
+        floor[0, :] = 2
+        latest = np.zeros(floor.shape, dtype=bool)
+        latest[10, 10] = True
+        ages = np.full(floor.shape, np.nan)
+        ages[10, 12] = 8.5
+        ages[10, 13] = 400
+        image = age_map(floor, latest, ages)
+        self.assertEqual(image.size, (40, 30))
+        self.assertEqual(image.getpixel((5, 0)), 0)
+        self.assertEqual(image.getpixel((5, 5)), 250)
+        self.assertEqual(image.getpixel((10, 10)), 10)
+        self.assertEqual(image.getpixel((12, 10)), 10 + 34)
+        self.assertEqual(image.getpixel((13, 10)), 210)
+
+    def test_age_map_uses_the_surveyed_plan_when_given(self):
+        floor = np.ones((4, 6), dtype=np.uint8)
+        floor[:, 0] = 2                                   # robot wall, ignored with a plan
+        latest = np.zeros(floor.shape, dtype=bool)
+        latest[1, 1] = True
+        ages = np.full(floor.shape, np.nan)
+        ages[1, 4] = 3.0                                  # outside the home on the plan
+        plan = np.full((8, 12), 255, dtype=np.uint8)
+        plan[:, :8] = 250
+        plan[:, 0] = 0
+        image = np.asarray(age_map(floor, latest, ages, plan))
+        self.assertEqual(image.shape, (8, 12))
+        self.assertEqual(image[2, 0], 0)
+        self.assertEqual(image[2, 2], 10)
+        self.assertEqual(image[0, 4], 250)
+        self.assertEqual(image[2, 9], 255)
+
+    def test_floor_cards_split_registered_and_other_cycles(self):
+        dataset, analysis = fixture()
+        other = dict(dataset["runs"][0], id="up", ended_at="2026-01-03T12:00:00Z")
+        dataset["runs"].append(other)
+        analysis["runs"].append({"id": "up", "coverage_eligible": False, "registration": {"accepted": False}})
+        self.assertEqual(map_layers(dataset, analysis)[3]["id"], "up")
+        self.assertEqual(map_layers(dataset, analysis, floor_filter="reference")[3]["id"], "run")
+        self.assertEqual(map_layers(dataset, analysis, floor_filter="other")[3]["id"], "up")
+        with tempfile.TemporaryDirectory() as temporary:
+            result = render(dataset, analysis, temporary)
+            self.assertIn("floor-other", result)
+            with Image.open(result["ages"]) as image:      # the age layer stays on the mapped floor
+                self.assertTrue(image.info["anchor"].startswith("2026-01-02T12:00:00"))
+
     def test_rejected_registration_uses_source_not_reference(self):
         dataset, analysis = fixture(False)
         floor, trace, _, _, _, accepted = map_layers(dataset, analysis)
@@ -57,6 +104,11 @@ class RenderTests(unittest.TestCase):
             with Image.open(result["latest"]) as image:
                 self.assertEqual(image.size, (1200, 800))
                 self.assertEqual(image.mode, "RGB")
+            with Image.open(result["ages"]) as image:
+                self.assertEqual(image.mode, "L")
+                self.assertTrue(image.info["anchor"].startswith("2026-01-02T12:00:00"))
+            self.assertIn("floor-reference", result)
+            self.assertNotIn("floor-other", result)
             self.assertFalse(list(Path(temporary).glob("*.tmp")))
 
     def test_compact_eink_card_keeps_requested_height(self):

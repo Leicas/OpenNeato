@@ -59,7 +59,14 @@ def snapshot(base):
     keys = ("state", "event_id", "image_run_id")
     if any(before.get(key) != after.get(key) for key in keys) or after.get("state") != "ready":
         raise ValueError("navigation generation changed during image fetch")
-    return after, {"latest.png": latest, "eink.png": eink}
+    images = {"latest.png": latest, "eink.png": eink}
+    # Per-floor cards exist only once a cycle of that floor has been analysed: best effort.
+    for name in ("floor-reference.png", "floor-other.png"):
+        try:
+            images[name] = get_png(image_url(base, "/" + name))
+        except Exception:  # noqa: BLE001 - optional artefact
+            continue
+    return after, images
 
 
 def load_ntfy(config_dir):
