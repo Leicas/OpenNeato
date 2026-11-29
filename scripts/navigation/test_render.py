@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from scripts.navigation.render import _draw_map, age_map, map_layers, render
+from scripts.navigation.render import _draw_map, age_map, map_layers, render, render_on_backdrop
 
 
 def fixture(accepted=True):
@@ -79,6 +79,18 @@ class RenderTests(unittest.TestCase):
             self.assertIn("floor-other", result)
             with Image.open(result["ages"]) as image:      # the age layer stays on the mapped floor
                 self.assertTrue(image.info["anchor"].startswith("2026-01-02T12:00:00"))
+
+    def test_backdrop_card_paints_passes_on_the_floor_only(self):
+        dataset, analysis = fixture()
+        layers = map_layers(dataset, analysis, floor_filter="reference")
+        backdrop = Image.new("RGB", (60, 40), (250, 250, 250))
+        backdrop.paste((172, 172, 172), (0, 0, 60, 6))                   # a wall across the top
+        placement = {"scale": 20.0, "theta": 0.0, "tx": 10.0, "ty": 10.0, "flip": 1}
+        card = render_on_backdrop(backdrop, placement, layers, "Rez-de-chaussée", width=60)
+        self.assertEqual(card.size, (60, 40 + 150))
+        self.assertEqual(card.getpixel((30, 2)), (172, 172, 172))        # wall untouched
+        self.assertLess(card.getpixel((12, 12))[0], 200)                 # the cycle's cell is tinted
+        self.assertEqual(card.getpixel((55, 35)), (250, 250, 250))       # unvisited floor untouched
 
     def test_rejected_registration_uses_source_not_reference(self):
         dataset, analysis = fixture(False)

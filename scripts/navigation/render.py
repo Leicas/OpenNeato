@@ -191,6 +191,79 @@ def _draw_map(floor, latest_mask, age_days, box_size, monochrome=True):
     return image.convert("L") if monochrome else image
 
 
+def load_backdrop(key, run_id=None):
+    """Optional drawn plan of a floor, with where the robot grid sits on it.
+
+    Private files $DATA_DIR/backdrop-<key>.png and .json: {"scale", "theta", "tx", "ty",
+    "flip"} with image_xy = scale * R(theta) * [x * flip, y] + t for grid cell (x, y).
+    A placement carrying "run_id" only applies to that cycle (a floor without a
+    persistent map gives every cycle its own grid).
+    """
+    base = Path(os.environ.get("DATA_DIR", "/data")) / f"backdrop-{key}"
+    try:
+        placement = json.loads(base.with_suffix(".json").read_text(encoding="utf-8"))
+        with Image.open(base.with_suffix(".png")) as image:
+            backdrop = image.convert("RGB")
+    except (OSError, ValueError):
+        return None
+    if placement.get("run_id") not in (None, run_id):
+        return None
+    return backdrop, placement
+
+
+def render_on_backdrop(backdrop, placement, layers, heading, recent_days=7, width=1600):
+    """Passes painted on the drawn plan: last cycle solid, last days lighter, older hatched."""
+    floor, latest_mask, age_days, latest = layers[0], layers[1], layers[2], layers[3]
+    plan = np.asarray(backdrop).astype(np.float32)
+    height, full_width = plan.shape[:2]
+    v, u = np.mgrid[0:height, 0:full_width]
+    px = (u - placement["tx"]) / placement["scale"]
+    py = (v - placement["ty"]) / placement["scale"]
+    cos, sin = np.cos(placement["theta"]), np.sin(placement["theta"])
+    gx = np.rint((cos * px + sin * py) * placement.get("flip", 1)).astype(int)
+    gy = np.rint(-sin * px + cos * py).astype(int)
+    inside = (gx >= 0) & (gx < floor.shape[1]) & (gy >= 0) & (gy < floor.shape[0])
+    gx, gy = np.clip(gx, 0, floor.shape[1] - 1), np.clip(gy, 0, floor.shape[0] - 1)
+    last = inside & latest_mask[gy, gx]
+    ages = np.where(inside, age_days[gy, gx], np.nan)
+    recent = np.isfinite(ages) & (ages <= recent_days) & ~last
+    older = np.isfinite(ages) & (ages > recent_days) & ~last
+    paintable = plan.mean(axis=2) >= 200                       # floor only: walls and labels stay as drawn
+    teal = np.array([20, 150, 136], dtype=np.float32)
+    hatch = ((u + v) % 16) < 5
+    for mask, alpha in ((older & hatch, 0.30), (recent, 0.30), (last, 0.62)):
+        mask = mask & paintable
+        plan[mask] = plan[mask] * (1 - alpha) + teal * alpha
+    footer = 150
+    canvas = Image.new("RGB", (full_width, height + footer), "white")
+    canvas.paste(Image.fromarray(plan.astype(np.uint8)), (0, 0))
+    draw = ImageDraw.Draw(canvas)
+    status = {"complete": "terminé", "incomplete": "incomplet", "canceled": "interrompu"}.get(
+        latest.get("status") if latest else None, "état inconnu")
+    date = _stamp(latest.get("ended_at") or latest.get("started_at")) if latest else None
+    zone = ZoneInfo(os.environ.get("TZ", "America/Toronto"))
+    when = date.astimezone(zone).strftime("%d/%m à %H:%M") if date else "date inconnue"
+    draw.text((30, height + 22), f"{heading} · dernier passage le {when} ({status})", font=_font(48), fill=(30, 40, 45))
+    x = 30
+    for label, kind in (("Dernier passage", "last"), (f"Moins de {recent_days} jours", "recent"), ("Plus ancien", "older")):
+        box = [x, height + 92, x + 44, height + 136]
+        draw.rectangle(box, fill="white", outline=(90, 100, 105), width=2)
+        if kind == "older":
+            swatch = Image.new("RGB", (40, 40), "white")
+            lines = ImageDraw.Draw(swatch)
+            for offset in range(-40, 40, 16):
+                lines.line([(offset, 40), (offset + 40, 0)], fill=(150, 205, 198), width=5)
+            canvas.paste(swatch, (x + 2, height + 94))
+        else:
+            shade = tuple(int(255 * (1 - a) + c * a) for c, a in zip(teal, [0.62 if kind == "last" else 0.30] * 3))
+            draw.rectangle([x + 2, height + 94, x + 42, height + 134], fill=shade)
+        draw.text((x + 58, height + 94), label, font=_font(36), fill=(60, 70, 75))
+        x += 58 + int(draw.textlength(label, font=_font(36))) + 60
+    if canvas.width > width:
+        canvas = canvas.resize((width, round(canvas.height * width / canvas.width)), Image.Resampling.LANCZOS)
+    return canvas
+
+
 def _render_card(layers, size, monochrome=True, heading=None):
     width, height = size
     if width < 320 or height < 220:
@@ -258,8 +331,13 @@ def render(dataset, analysis, output_dir, *, eink_size=(680, 300), latest_size=(
             candidate = (plan, *candidate[1:])
         floors[key] = candidate
         path, temporary = output / f"floor-{key}.png", output / f"floor-{key}.png.tmp"
-        _render_card(candidate, latest_size, monochrome=False,
-                     heading=os.environ.get(f"FLOOR_{key.upper()}_NAME", heading)).save(temporary, format="PNG")
+        heading = os.environ.get(f"FLOOR_{key.upper()}_NAME", heading)
+        backdrop = load_backdrop(key, candidate[3]["id"])
+        if backdrop is not None:
+            card = render_on_backdrop(*backdrop, candidate, heading.split(" (")[0])
+        else:
+            card = _render_card(candidate, latest_size, monochrome=False, heading=heading)
+        card.save(temporary, format="PNG", optimize=True)
         temporary.replace(path)
         result["floor-" + key] = path
     # Age layer for the kitchen e-paper renderer, which chooses its own tones. It follows
