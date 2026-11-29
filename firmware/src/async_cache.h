@@ -5,6 +5,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <functional>
+#include <memory>
 #include <vector>
 
 // Generic async cache with TTL, request deduplication, and explicit invalidation.
@@ -77,7 +78,11 @@ public:
         // Everything decided under the lock, everything *done* outside it.
         bool hit = false;
         unsigned long age = 0;
-        T value{};
+        // The copy handed to callbacks lives on the heap, never on the stack:
+        // T can be a whole LIDAR scan (LdsScanData, 5.8 KB), the loop task's
+        // stack is not much larger, and a copy of it there took the bridge
+        // down on the first /api/lidar request.
+        std::unique_ptr<T> value;
         std::vector<Callback> abandoned;
         bool startFetch = false;
         unsigned long gen = 0;
@@ -87,7 +92,7 @@ public:
             // Cache hit — value is fresh
             hit = true;
             age = millis() - cachedAt;
-            value = cached;
+            value.reset(new T(cached));
         } else {
             // A fetch that never calls back used to wedge this cache for good:
             // `fetching` stayed true, every later get() queued behind it and was
@@ -106,6 +111,8 @@ public:
                 fetching = false;
                 abandoned = std::move(waiters);
                 waiters.clear();
+                if (!abandoned.empty())
+                    value.reset(new T(cached));
             }
 
             // Add to waiters list
@@ -123,7 +130,6 @@ public:
                 gen = ++generation;
                 startFetch = true;
             }
-            value = cached;
         }
         give();
 
@@ -131,11 +137,11 @@ public:
             if (hitFunc)
                 hitFunc(age);
             if (callback)
-                callback(true, value);
+                callback(true, *value);
             return;
         }
         for (auto& cb: abandoned) {
-            cb(false, value);
+            cb(false, *value);
         }
         if (startFetch) {
             // Outside the lock as well: the producer enqueues a serial command,
@@ -155,13 +161,13 @@ public:
         bool startFetch = false;
         unsigned long age = 0;
         unsigned long gen = 0;
-        T value{};
+        std::unique_ptr<T> value; // on the heap, see get()
 
         take();
         has = hasValue;
         if (has) {
             age = millis() - cachedAt;
-            value = cached;
+            value.reset(new T(cached));
             // A refresh that never called back is written off here exactly as
             // in get(); nobody waits on it, so there are no waiters to fail.
             if (fetching && millis() - fetchStartedAt >= FETCH_GIVE_UP_MS)
@@ -182,7 +188,7 @@ public:
         if (hitFunc)
             hitFunc(age);
         if (callback)
-            callback(true, value);
+            callback(true, *value);
         if (startFetch)
             fetcher([this, gen](bool ok, const T& data) { complete(gen, ok, data); });
     }
@@ -224,7 +230,6 @@ private:
     // callbacks after it.
     void complete(unsigned long gen, bool ok, const T& data) {
         std::vector<Callback> pending;
-        T value{};
 
         take();
         if (gen != generation) {
@@ -237,15 +242,19 @@ private:
             cachedAt = millis();
             hasValue = true;
         }
-        value = ok ? cached : data;
         // Moved out rather than iterated in place, so a waiter's callback is
         // free to call get() and queue itself again.
         pending = std::move(waiters);
         waiters.clear();
         give();
 
+        // `data` is the producer's own value, alive until this returns, and on
+        // success it is what was just stored: no copy is made here. This runs
+        // on the loop task, under the producer's frame, which for a LIDAR scan
+        // already holds one 5.8 KB LdsScanData; a second one overflowed the
+        // stack.
         for (auto& cb: pending) {
-            cb(ok, value);
+            cb(ok, data);
         }
     }
 
