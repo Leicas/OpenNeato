@@ -21,6 +21,9 @@ from .const import (
     LIVE_POLL_KEYS,
     SLOW_POLL_EVERY,
     SLOW_POLL_KEYS,
+    WEDGED_AFTER_TIMEOUTS,
+    WEDGED_BACKOFF_CYCLES,
+    WEDGED_BACKOFF_MAX_CYCLES,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -112,6 +115,12 @@ class OpenNeatoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # fill the log, so each is dropped after its first 404 until the
         # integration reloads (a firmware OTA needs a reload to be noticed).
         self.unsupported: set[str] = set()
+        # Endpoints that keep timing out while the bridge answers the others
+        # (see WEDGED_AFTER_TIMEOUTS): timeouts in a row, and the cycle before
+        # which each is not asked again.
+        self._timeouts: dict[str, int] = {}
+        self._skip_until: dict[str, int] = {}
+        self._timed_out: set[str] = set()
         self._fetchers: dict[str, Callable[[], Awaitable[Any]]] = {
             "state": api.get_state,
             "charger": api.get_charger,
@@ -164,8 +173,38 @@ class OpenNeatoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 or self._has_recording(previous.get("history"))
             ) and self._cycle % LIVE_POLL_EVERY == 0:
                 keys.extend(LIVE_POLL_KEYS)
-        # De-duplicate, keep order, drop what this firmware cannot serve.
-        return [k for k in dict.fromkeys(keys) if k not in self.unsupported]
+        # De-duplicate, keep order, drop what this firmware cannot serve and
+        # what is being left alone because it stopped answering.
+        return [
+            k for k in dict.fromkeys(keys)
+            if k not in self.unsupported and self._cycle >= self._skip_until.get(k, 0)
+        ]
+
+    def _track_wedged(self, keys: list[str], failures: list[str]) -> None:
+        """Back off from endpoints that time out while the bridge is alive."""
+        alive = len(failures) < len(keys)
+        for key in keys:
+            if key not in self._timed_out:
+                if key not in failures and self._timeouts.pop(key, 0) >= WEDGED_AFTER_TIMEOUTS:
+                    _LOGGER.warning("Endpoint %s is answering again", key)
+                continue
+            if not alive:
+                # Nothing answered: the bridge is away, not one endpoint of it
+                continue
+            count = self._timeouts.get(key, 0) + 1
+            self._timeouts[key] = count
+            if count < WEDGED_AFTER_TIMEOUTS:
+                continue
+            cap = WEDGED_BACKOFF_CYCLES if key in CRITICAL_KEYS else WEDGED_BACKOFF_MAX_CYCLES
+            wait = min(cap, WEDGED_BACKOFF_CYCLES * 2 ** (count - WEDGED_AFTER_TIMEOUTS))
+            self._skip_until[key] = self._cycle + wait
+            if count == WEDGED_AFTER_TIMEOUTS:
+                _LOGGER.warning(
+                    "Endpoint %s timed out %d times in a row while the bridge answered "
+                    "the rest; it is asked less often until it answers. If it stays this "
+                    "way, restarting the bridge clears it",
+                    key, count,
+                )
 
     def _resolve(self, key: str, result: Any, data: dict[str, Any]) -> bool:
         """Store one fetch result in `data`; return True if it failed."""
@@ -192,6 +231,7 @@ class OpenNeatoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return True
 
         if isinstance(result, OpenNeatoConnectionError):
+            self._timed_out.add(key)
             _LOGGER.warning("Timeout/connection error on %s: %s", key, result)
         else:
             _LOGGER.warning("Failed to fetch %s: %s", key, result)
@@ -219,9 +259,11 @@ class OpenNeatoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         data: dict[str, Any] = {}
         failures: list[str] = []
+        self._timed_out = set()
         for key, result in zip(keys, results):
             if self._resolve(key, result, data):
                 failures.append(key)
+        self._track_wedged(keys, failures)
 
         # Carry forward everything not polled this cycle so every section is
         # always present (unsupported ones keep their empty placeholder).

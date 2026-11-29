@@ -22,6 +22,18 @@ SLOW_POLL_KEYS = (
 SLOW_POLL_EVERY = 12  # cycles x DEFAULT_POLL_INTERVAL = 60 s
 LIVE_POLL_KEYS = ("history", "motors")
 LIVE_POLL_EVERY = 3  # cycles = 15 s, while the robot is active or a session is recording
+# An endpoint that times out this many polls in a row, while the bridge is
+# answering the others, is left alone for a while: 1 min, then 2, 4, 8, at most
+# 10. On firmware up to 1.14.1 a bridge endpoint can stop answering for good
+# (a lost serial callback leaves its cache waiting for ever), and every request
+# sent to it then is parked on the bridge and never freed, about 225 bytes
+# each. Polled every 5 s with a 30 s timeout that was 103 requests an hour,
+# the whole poll cycle stretched from 5 s to 35 s, and the bridge out of heap
+# and rebooting after some ten hours. The state and the charger are probed
+# again after a minute at most, since the vacuum entity reads from them.
+WEDGED_AFTER_TIMEOUTS = 3
+WEDGED_BACKOFF_CYCLES = 12        # 1 min at DEFAULT_POLL_INTERVAL
+WEDGED_BACKOFF_MAX_CYCLES = 120   # 10 min
 ACTIVE_UISTATE_SUBSTRINGS = (
     "CLEANINGRUNNING", "MANUALCLEANING", "CLEANINGPAUSED", "CLEANINGSUSPENDED", "DOCKING",
 )

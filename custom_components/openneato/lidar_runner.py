@@ -14,6 +14,7 @@ of its normal rate.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import time
@@ -26,7 +27,10 @@ from datetime import timedelta
 
 from .const import DOMAIN
 from .lidar_mapper import (
+    MERGE_MAX_FLOOR_ON_WALL,
     MERGE_MIN_OVERLAP,
+    floor_on_wall,
+    transform_cells,
     plan_calibration,
     AccumulatedMap,
     anchored_alignment,
@@ -62,6 +66,25 @@ LIVE_ALIGN_EVERY = 60.0      # seconds
 LIVE_ALIGN_SWITCH_MARGIN = 0.05
 BYTES_PER_POSE = 48          # firmware writes ~48 bytes per snapshot, every 2 s
 MAX_INTERVAL = 12.0
+
+# Reading a scan that was actually taken now.
+#
+# The bridge answers /api/lidar from a cache: whatever it read last, at once,
+# and it starts reading a new scan in the background if that one is older than
+# 1.5 s (firmware 275e75d, "serve stale lidar scans while refreshing"). Polled
+# every 4 s, that hands back the scan read at the *previous* poll, some three
+# seconds old, with nothing in the answer to say so. Stamped with the pose of
+# the moment it lays walls up to a metre from where they are, a different metre
+# each time, and thirty cleans of that is a solid blob.
+#
+# So the first answer is only a request for a new scan. Its points are kept to
+# recognise it by (two real scans never agree to the millimetre on 360 returns),
+# and the scan used is the first one that differs from it.
+SCAN_SETTLE_S = 1.0          # a scan is ~800 ms on the serial link
+SCAN_RETRY_S = 0.5
+SCAN_RETRIES = 2
+# The map's backup when an unusable one is replaced (see _finish)
+DISCARDED_SUFFIX = "_lidar_map_discarded"
 
 # Health is judged on growth since collection began, never window to window.
 #
@@ -126,6 +149,13 @@ class LidarMapRunner:
             _LOGGER.info(
                 "LIDAR map restored: %d wall cells from %d cleanings",
                 len(self._map.walls), self._map.sessions,
+            )
+        if self._map.walls and not self._map.usable:
+            _LOGGER.warning(
+                "LIDAR map: the stored map is not a plan (%.0f%% of the floor the robot "
+                "drove on is marked as wall, over %d cleans). It is not shown and not "
+                "added to; the next clean that starts on the dock replaces it",
+                100 * self._map.floor_on_wall(), self._map.sessions,
             )
         self._unsub_coordinator = self.coordinator.async_add_listener(self._handle_update)
 
@@ -202,7 +232,10 @@ class LidarMapRunner:
             # sits closest to the scan's own instant.
             raw = await self.api.send_serial_command("GetRobotPos Smooth")
             pose = parse_pose(str(raw))
-            payload = await self.api.get_lidar()
+            payload = await self._async_fresh_scan()
+            if payload is None:
+                _LOGGER.debug("LIDAR mapping: no new scan from the bridge, sample skipped")
+                return
             points = scan_points(payload)
             # Pose again, after the scan. A scan is a ~800 ms serial round
             # trip, so the pose taken before it is that far stale by the time
@@ -256,6 +289,23 @@ class LidarMapRunner:
         ):
             self.hass.async_create_task(self._async_fit())
 
+    async def _async_fresh_scan(self) -> dict[str, Any] | None:
+        """A scan read after this call started, or None if the bridge gave none.
+
+        The pose is read before this and again after it, and the serial link
+        is first in, first out, so the scan returned was taken between the two.
+        """
+        asked = await self.api.get_lidar()
+        stale = asked.get("points")
+        delay = SCAN_SETTLE_S
+        for _ in range(1 + SCAN_RETRIES):
+            await asyncio.sleep(delay)
+            payload = await self.api.get_lidar()
+            if payload.get("points") != stale:
+                return payload
+            delay = SCAN_RETRY_S
+        return None
+
     async def _async_fit(self) -> None:
         """Fit the clean so far onto the map, for the live replay.
 
@@ -266,10 +316,12 @@ class LidarMapRunner:
         captures = self._drop_slow_scans(list(self._captures))
         if self._fitting or len(captures) < LIVE_ALIGN_MIN_CAPTURES or not self._map:
             return
+        if not self._map.usable:
+            return
         self._fitting = True
         self._fit_at = time.monotonic()
         try:
-            walls, _floor = await self.hass.async_add_executor_job(
+            walls, floor = await self.hass.async_add_executor_job(
                 build_session_grids, [c[:4] for c in captures]
             )
             dock = self._map.dock_shift() if self._started_docked else None
@@ -290,6 +342,17 @@ class LidarMapRunner:
             self._session_name, source, quarter * 90 + deg, dx, dy, 100 * overlap,
         )
         if overlap < MERGE_MIN_OVERLAP or not self._collecting:
+            return
+        # A fit that has the robot driving through the map's walls is not one,
+        # whatever it scored: the clean is somewhere the map does not cover
+        crossing = floor_on_wall(
+            set(transform_cells(floor, (quarter, dx, dy, deg))), self._map.walls
+        )
+        if crossing > MERGE_MAX_FLOOR_ON_WALL:
+            _LOGGER.debug(
+                "LIDAR mapping: live fit of %s dropped, %.0f%% of its floor is wall on the map",
+                self._session_name, 100 * crossing,
+            )
             return
         # The first fit is taken; after that only one that fits clearly better
         if self._fit is None or overlap >= self._fit_score + LIVE_ALIGN_SWITCH_MARGIN:
@@ -373,6 +436,11 @@ class LidarMapRunner:
         walls, floor = await self.hass.async_add_executor_job(
             build_session_grids, [c[:4] for c in captures]
         )
+        if self._map.walls and not self._map.usable and self._started_docked:
+            # merge_session is about to replace it; keep what it was
+            await Store(
+                self.hass, STORAGE_VERSION, f"{DOMAIN}_{self.entry_id}{DISCARDED_SUFFIX}"
+            ).async_save(self._map.as_dict())
         report = await self.hass.async_add_executor_job(
             self._map.merge_session, walls, floor, self._session_name, self._guess, self._started_docked
         )
@@ -414,7 +482,7 @@ class LidarMapRunner:
 
     async def async_render(self) -> tuple[bytes, dict[str, float]] | None:
         """Render the accumulated map, or None if nothing is mapped yet."""
-        if not self._map or not self._map.walls:
+        if not self._map or not self._map.usable:
             return None
         return await self.hass.async_add_executor_job(
             render_plan, self._map.walls, self._map.floor
@@ -422,7 +490,7 @@ class LidarMapRunner:
 
     def calibration(self) -> dict[str, float] | None:
         """Where the plan sits in the world, without rendering it."""
-        if not self._map or not self._map.walls:
+        if not self._map or not self._map.usable:
             return None
         return plan_calibration(self._map.walls, self._map.floor)
 
@@ -433,12 +501,17 @@ class LidarMapRunner:
           merged    the clean was merged into the map with it
           fitted    the clean was not merged; its own fit from its scans
           live      the clean is recording; its own fit so far
-          previous  the last merged clean's (a recording clean before its own
-                    fit is ready, or a clean with no alignment of its own),
-                    since the robot's frame stays the same from clean to clean
           none      nothing to go on: the robot's raw frame
+
+        A clean with no alignment of its own used to borrow the last merged
+        clean's ("previous"). That holds only while the robot's zero is the
+        same place, and a clean with no fit is exactly the one for which
+        nothing says so: started off the dock, or on another storey, it was
+        drawn turned and shifted onto a plan it has nothing to do with. Such a
+        clean is now served as recorded, and without the plan behind it (see
+        websocket._floorplan_payload).
         """
-        if not self._map:
+        if not self._map or not self._map.usable:
             return None, "none"
         own = self._map.alignment_of(session_name)
         if own:
@@ -451,8 +524,7 @@ class LidarMapRunner:
             if dock is not None:
                 quarter = int(self._guess[0]) if self._guess else 0
                 return (quarter, round(dock[0]), round(dock[1]), 0.0), "dock"
-        latest = self._map.latest_merged()
-        return (latest, "previous") if latest else (None, "none")
+        return None, "none"
 
     def view_rotation(self, user_offset: float = 0.0) -> float:
         """Rotation that stands the map upright, plus the user's offset."""

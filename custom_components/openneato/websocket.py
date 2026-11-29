@@ -120,8 +120,21 @@ def _resolve_entry(
     )
 
 
-def _floorplan_payload(hass: HomeAssistant, entry_id: str) -> dict[str, Any] | None:
+# How a clean can be lined up with the plan (LidarMapRunner.resolve). A clean
+# served with any other source is in the robot's own frame, and the plan drawn
+# behind it would be in a different one.
+ON_THE_PLAN = frozenset({"merged", "fitted", "live", "dock"})
+
+
+def _floorplan_payload(
+    hass: HomeAssistant, entry_id: str, session: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
     """Expose the background so the card draws the same plan the cameras do.
+
+    Given a parsed session, the plan is only offered if that session is lined
+    up with it: a clean the map could not place (another storey, a start away
+    from the dock with nothing to fit yet) is drawn on an empty background
+    rather than across a plan of somewhere else.
 
     A LIDAR-built map wins over a hand-calibrated image: it is drawn in the
     robot's own frame, so its origin and scale are exact rather than fitted,
@@ -133,6 +146,8 @@ def _floorplan_payload(hass: HomeAssistant, entry_id: str) -> dict[str, Any] | N
     """
     entry = hass.config_entries.async_get_entry(entry_id)
     if entry is None:
+        return None
+    if session is not None and session.get("alignment_source") not in ON_THE_PLAN:
         return None
 
     stored = hass.data.get(DOMAIN, {}).get(entry_id)
@@ -261,7 +276,7 @@ async def ws_get_session(
     if cached is not None:
         connection.send_result(
             msg["id"],
-            {**cached, "floorplan": _floorplan_payload(hass, entry_id), "recording": False},
+            {**cached, "floorplan": _floorplan_payload(hass, entry_id, cached), "recording": False},
         )
         return
 
@@ -274,7 +289,7 @@ async def ws_get_session(
         if live is not None and time.monotonic() - live[0] < LIVE_SESSION_TTL:
             connection.send_result(
                 msg["id"],
-                {**live[1], "floorplan": _floorplan_payload(hass, entry_id), "recording": True},
+                {**live[1], "floorplan": _floorplan_payload(hass, entry_id, live[1]), "recording": True},
             )
             return
 
@@ -325,7 +340,7 @@ async def ws_get_session(
 
     connection.send_result(
         msg["id"],
-        {**parsed, "floorplan": _floorplan_payload(hass, entry_id), "recording": recording},
+        {**parsed, "floorplan": _floorplan_payload(hass, entry_id, parsed), "recording": recording},
     )
 
 
