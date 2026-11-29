@@ -96,6 +96,22 @@ PREFER_NEAR_MARGIN = 0.05
 FINE_TURN_MAX_DEG = 4.0
 FINE_TURN_STEP_DEG = 0.5
 
+# A plan is walls round the floor the robot drove on, and the robot cannot
+# drive through a wall. So the share of driven floor that is also confident
+# wall says whether a grid is a plan at all, whatever it scored on overlap.
+#
+# The overlap score cannot say it: it is the share of a clean's wall cells that
+# land on *any* cell the map has ever seen hit, and once a map has gone wrong
+# nearly every cell has been. On the map this was written against (30 cleans,
+# 35158 cells hit, 20750 of them confident walls against 16297 floor cells),
+# 97% of the driven floor was wall, the plan drew as one solid blob, and a
+# bare 4.3 x 7 m rectangle fitted it with an overlap of 1.00.
+#
+# Simulated on a 10 x 6 m home with scans read at the pose they are stamped
+# with, the share stays under 10% (see tests/ha/test_lidar_mapper.py).
+MAP_MAX_FLOOR_ON_WALL = 0.35     # above this the accumulated map is not a plan
+MERGE_MAX_FLOOR_ON_WALL = 0.30   # above this a clean does not belong on the map
+
 
 # ── geometry ────────────────────────────────────────────────────────
 
@@ -222,7 +238,11 @@ def align_near(
     """
     if not ref_walls or not new_walls:
         return 0, 0, 0, 0.0
-    quarter, gx, gy = (int(v) for v in guess)
+    # A stored alignment is (quarter, dx, dy) or (quarter, dx, dy, deg); only
+    # the first three are searched round. Unpacking all of it raised on every
+    # four-value guess, which is every guess since merges started storing the
+    # small turn: no clean was fitted or merged from then on.
+    quarter, gx, gy = (int(v) for v in guess[:3])
     ref = set(ref_walls)
     rotated = _rotate_cells(new_walls, quarter)
     best = (quarter, gx, gy, -1.0)
@@ -306,6 +326,23 @@ def align_to_reference(
                     if score > best[3]:
                         best = (quarter, dx, dy, score)
     return best
+
+
+def floor_on_wall(
+    floor: Iterable[tuple[int, int]],
+    walls: dict[tuple[int, int], int],
+    min_hits: int = WALL_MIN_HITS,
+) -> float:
+    """Share of driven floor cells that are also confident wall cells.
+
+    Near zero for a plan, since the robot does not drive through walls. High
+    when scans were projected from the wrong place, when a clean was merged
+    out of line, or when the clean is of somewhere else (another storey).
+    """
+    cells = floor if isinstance(floor, (set, frozenset)) else set(floor)
+    if not cells:
+        return 0.0
+    return sum(1 for cell in cells if walls.get(cell, 0) >= min_hits) / len(cells)
 
 
 def manhattan_angle(cells: Iterable[tuple[int, int]]) -> float:
@@ -480,6 +517,28 @@ class AccumulatedMap:
         dock = data.get("dock")
         self.dock: dict[str, float] | None = dict(dock) if dock else None
 
+    def floor_on_wall(self) -> float:
+        """Share of the map's driven floor that is also confident wall."""
+        return floor_on_wall(self.floor, self.walls)
+
+    @property
+    def usable(self) -> bool:
+        """Whether the grid is a plan: it has walls, and the floor is not wall.
+
+        An unusable map is neither drawn nor fitted against nor added to; the
+        next clean that starts on the dock replaces it (see merge_session).
+        """
+        return bool(self.walls) and self.floor_on_wall() <= MAP_MAX_FLOOR_ON_WALL
+
+    def reset(self) -> None:
+        """Forget everything, so the next docked clean starts a new map."""
+        self.walls = {}
+        self.floor = set()
+        self.sessions = 0
+        self.quarter_lock = 0
+        self.alignments = {}
+        self.dock = None
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "walls": {f"{cx},{cy}": n for (cx, cy), n in self.walls.items()},
@@ -551,6 +610,50 @@ class AccumulatedMap:
         report: dict[str, Any] = {"session_walls": len(walls), "realigned": False}
         quarter, dx, dy, deg = 0, 0, 0, 0.0
 
+        def refuse(reason: str, message: str, *args: Any) -> dict[str, Any]:
+            report["rejected"] = True
+            report["reason"] = reason
+            _LOGGER.warning("LIDAR map: " + message + "; not merging this clean", *args)
+            return report
+
+        # The clean's own scans against its own floor, before the map is
+        # involved at all: walls laid across the floor the robot drove on mean
+        # the scans were not taken where the poses say (a stale scan paired
+        # with a fresh pose does exactly this).
+        smear = floor_on_wall(floor, walls)
+        report["session_floor_on_wall"] = round(smear, 3)
+        if smear > MERGE_MAX_FLOOR_ON_WALL:
+            return refuse(
+                "session_smeared",
+                "%.0f%% of the floor this clean drove on is wall in its own scans",
+                100 * smear,
+            )
+
+        if self.walls and not self.usable:
+            if not docked:
+                return refuse(
+                    "map_unusable",
+                    "the stored map is not a plan (%.0f%% of its floor is wall) and "
+                    "only a clean that starts on the dock can replace it",
+                    100 * self.floor_on_wall(),
+                )
+            _LOGGER.warning(
+                "LIDAR map: the stored map is not a plan (%.0f%% of its floor is wall, "
+                "%d cleans); starting a new one from this clean",
+                100 * self.floor_on_wall(), self.sessions,
+            )
+            report["rebuilt"] = True
+            self.reset()
+
+        if not self.walls and not docked:
+            # The first clean fixes the map's frame, and every later docked
+            # clean is anchored on the dock in it. A clean started elsewhere
+            # (carried upstairs, say) must not be what the map is built on.
+            return refuse(
+                "seed_needs_dock",
+                "there is no map yet and this clean did not start on the dock",
+            )
+
         if self.walls:
             dock = self.dock_shift() if docked else None
             if dock is not None:
@@ -562,6 +665,7 @@ class AccumulatedMap:
                 # Nothing lines up. Rather than corrupt a good map with a bad
                 # fit, keep what we have and say so.
                 report["rejected"] = True
+                report["reason"] = "low_overlap"
                 _LOGGER.warning(
                     "LIDAR map: new session only overlaps %.0f%% of the stored "
                     "map; refusing to merge it", 100 * overlap,
@@ -580,6 +684,18 @@ class AccumulatedMap:
                 moved[cell] = moved.get(cell, 0) + n
             walls = moved
             floor = set(transform_cells(floor, align))
+            # Overlap alone is not enough (see MAP_MAX_FLOOR_ON_WALL): where
+            # the fit puts this clean, did the robot drive through the map's
+            # walls? If so the fit is wrong, or this is not the mapped storey.
+            crossing = floor_on_wall(floor, self.walls)
+            report["floor_on_wall"] = round(crossing, 3)
+            if crossing > MERGE_MAX_FLOOR_ON_WALL:
+                return refuse(
+                    "floor_on_walls",
+                    "where it fits (%.0f%% overlap), %.0f%% of the floor this clean "
+                    "drove on is wall on the stored map",
+                    100 * overlap, 100 * crossing,
+                )
 
         if session_name:
             self.record(session_name, (quarter, dx, dy, deg), "merged")
