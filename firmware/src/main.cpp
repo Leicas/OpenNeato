@@ -37,6 +37,15 @@ WebServer webServer(server, neatoSerial, dataLogger, systemManager, firmwareMana
 // Tracks whether web server has been started (may be deferred if WiFi was slow at boot)
 bool webServerStarted = false;
 
+// The Arduino core sizes loopTask from this weak hook; its default is 8192.
+// Everything that runs during a clean sits on this one task (the UART state
+// machine, the LIDAR scan parse, the history writer), and a parsed scan alone
+// is 5.8 KB of it. 16 KB is the figure Philou95/OpenNeato settled on after
+// measuring 13172 bytes used during a clean.
+size_t getArduinoLoopTaskStackSize() {
+    return 16384;
+}
+
 void setup() {
     Serial.begin(115200);
     delay(1000); // Wait for serial to be ready

@@ -2,6 +2,8 @@
 #define NEATO_SERIAL_H
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <functional>
 #include <vector>
 #include "config.h"
@@ -186,14 +188,36 @@ public:
 
     // -- Status --------------------------------------------------------------
 
-    bool isBusy() const { return state != QUEUE_IDLE || !queue.empty(); }
-    int queueDepth() const { return static_cast<int>(queue.size()); }
+    // Both read `queue`, which the AsyncTCP task writes -- see queueMutex below.
+    bool isBusy() const;
+    int queueDepth() const;
 
 private:
     void tick() override; // Called every loop() iteration (intervalMs = 0 — UART state machine)
 
     HardwareSerial& uart = Serial1;
     std::vector<CommandEntry> queue;
+
+    // -- Two tasks, one queue ------------------------------------------------
+    //
+    // enqueue() runs on the **AsyncTCP** task: the HTTP handlers reach it in a
+    // straight line -- GET /api/sensors -> getDigitalSensors() ->
+    // digitalCache.get() -> the fetcher -> enqueue() -> queue.insert(). tick(),
+    // dequeueNext() and queue.erase() run on the **Arduino loop** task. None of
+    // it was synchronised: a std::vector mutated from both sides.
+    //
+    // An insert landing inside an erase loses or mangles an entry. A lost entry
+    // is a callback that never fires, which is what left one endpoint
+    // unanswered for hours at a time on this bridge (every request to it timing
+    // out while the others answered) until the heap ran out and it rebooted; a
+    // mangled one is a panic, or a command that goes out empty.
+    //
+    // The queue is only ever touched under this mutex, and **no callback is
+    // invoked while holding it** -- a rejected caller's callback is free to
+    // enqueue again.
+    mutable SemaphoreHandle_t queueMutex = xSemaphoreCreateMutex();
+    void takeQueue() const { xSemaphoreTake(queueMutex, portMAX_DELAY); }
+    void giveQueue() const { xSemaphoreGive(queueMutex); }
     QueueState state = QUEUE_IDLE;
     bool manualCleanActive = false;
 
