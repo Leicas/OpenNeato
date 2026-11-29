@@ -113,9 +113,9 @@ void NeatoSerial::tick() {
                 queuePauseMs = 0;
                 dropQueued("quiet window ended");
             }
-            if (!queue.empty()) {
-                dequeueNext();
-            }
+            // No queue.empty() here: `queue` is written by the AsyncTCP task,
+            // and dequeueNext() makes the same check under the mutex.
+            dequeueNext();
             break;
 
         case QUEUE_UPLOAD_WAIT_REQ:
@@ -190,31 +190,64 @@ void NeatoSerial::tick() {
 
 bool NeatoSerial::enqueue(const String& command, std::function<void(bool, const String&)> callback,
                           CommandPriority priority, bool waitForResponse) {
+    // A command whose String carries a null buffer must never reach the queue.
+    // Arduino's String may legitimately be in that state (String(nullptr), a
+    // failed allocation, a concatenation with such an operand), and
+    // String::operator=(String&&) then memmoves from that null pointer without
+    // checking it: one such entry turns the next queue.erase(), which
+    // move-assigns every remaining entry down a slot, into a load from address
+    // zero. An empty command is meaningless on the wire anyway, so reject it.
+    if (command.isEmpty()) {
+        auto caller = reinterpret_cast<uint32_t>(__builtin_return_address(0));
+        LOG("NEATO", "Rejecting empty command from 0x%08x", static_cast<unsigned>(caller));
+        if (loggerCallback)
+            loggerCallback("<empty command from 0x" + String(caller, HEX) + ">", CMD_INVALID, 0, "", queueDepth(), 0,
+                           0);
+        if (callback)
+            callback(false, "");
+        return false;
+    }
+
     // Fail fast during the quiet window instead of parking the command (and
     // its HTTP request) until the window ends.
     if (queuePauseMs != 0) {
         LOG("NEATO", "Queue paused, rejecting: %s", command.c_str());
         if (loggerCallback)
-            loggerCallback(command, CMD_QUEUE_FULL, 0, "", static_cast<int>(queue.size()), 0, 0);
+            loggerCallback(command, CMD_QUEUE_FULL, 0, "", queueDepth(), 0, 0);
         if (callback)
             callback(false, "");
         return false;
     }
-    if (static_cast<int>(queue.size()) >= NEATO_QUEUE_MAX_SIZE) {
+
+    // Everything decided under the lock, everything *done* outside it. A
+    // rejected caller's callback is free to enqueue again, and firing it while
+    // holding the mutex would deadlock the first time it did.
+    int depth = 0;
+    bool full = false;
+
+    takeQueue();
+    depth = static_cast<int>(queue.size());
+    if (depth >= NEATO_QUEUE_MAX_SIZE) {
+        full = true;
+    } else {
+        // Lower number = higher priority. Keep FIFO order within same priority.
+        auto it = queue.begin();
+        for (; it != queue.end(); ++it) {
+            if (it->priority > priority)
+                break;
+        }
+        queue.insert(it, {command, static_cast<uint8_t>(priority), callback, waitForResponse});
+    }
+    giveQueue();
+
+    if (full) {
         LOG("NEATO", "Queue full, rejecting: %s", command.c_str());
         if (loggerCallback)
-            loggerCallback(command, CMD_QUEUE_FULL, 0, "", static_cast<int>(queue.size()), 0, 0);
+            loggerCallback(command, CMD_QUEUE_FULL, 0, "", depth, 0, 0);
         if (callback)
             callback(false, "");
         return false;
     }
-    // Lower number = higher priority. Keep FIFO order within same priority.
-    auto it = queue.begin();
-    for (; it != queue.end(); ++it) {
-        if (it->priority > priority)
-            break;
-    }
-    queue.insert(it, {command, static_cast<uint8_t>(priority), callback, waitForResponse});
     return true;
 }
 
@@ -225,14 +258,21 @@ std::function<void(bool, const String&)> NeatoSerial::wrapAction(std::function<v
 }
 
 void NeatoSerial::dequeueNext() {
-    if (queue.empty())
-        return;
+    // `entry` is copy-assigned, not move-assigned, and deliberately so: copying
+    // a String checks the source buffer for null, moving one does not.
+    CommandEntry entry;
 
+    takeQueue();
+    if (queue.empty()) {
+        giveQueue();
+        return;
+    }
     // Capture queue depth before dequeue (for logging)
     queueDepthAtStart = static_cast<int>(queue.size());
-
-    CommandEntry entry = queue.front();
+    entry = queue.front();
+    // The shift this performs must not run while the AsyncTCP task is inserting.
     queue.erase(queue.begin());
+    giveQueue();
 
     currentCommand = entry.command;
     currentCallback = entry.callback;
@@ -240,6 +280,24 @@ void NeatoSerial::dequeueNext() {
     responseBuffer = "";
 
     state = QUEUE_SENDING;
+}
+
+// Both are called from the AsyncTCP task (HTTP handlers) as well as the loop
+// task, so both read the queue under the mutex. `state` is written only by the
+// loop task and is read here unlocked: a torn read of an enum can only make
+// isBusy() briefly disagree, which no caller acts on irreversibly.
+bool NeatoSerial::isBusy() const {
+    takeQueue();
+    bool busy = !queue.empty();
+    giveQueue();
+    return state != QUEUE_IDLE || busy;
+}
+
+int NeatoSerial::queueDepth() const {
+    takeQueue();
+    int depth = static_cast<int>(queue.size());
+    giveQueue();
+    return depth;
 }
 
 void NeatoSerial::flushUartRx() {
@@ -1012,8 +1070,7 @@ void NeatoSerial::finishUpload(bool ok, const String& message) {
     state = QUEUE_INTER_DELAY;
 
     if (loggerCallback)
-        loggerCallback(cmd, ok ? CMD_SUCCESS : CMD_SERIAL_ERROR, elapsed, message, static_cast<int>(queue.size()),
-                       upload.total, 0);
+        loggerCallback(cmd, ok ? CMD_SUCCESS : CMD_SERIAL_ERROR, elapsed, message, queueDepth(), upload.total, 0);
     if (cb)
         cb(ok, message);
 }
@@ -1027,10 +1084,13 @@ bool NeatoSerial::resetNetwork(std::function<void(bool)> callback) {
 // -- Quiet window ------------------------------------------------------------
 
 void NeatoSerial::dropQueued(const char *why) {
-    if (queue.empty())
-        return;
+    // Swapped out under the lock; the callbacks below run after it is released.
     std::vector<CommandEntry> dropped;
+    takeQueue();
     dropped.swap(queue);
+    giveQueue();
+    if (dropped.empty())
+        return;
     LOG("NEATO", "Dropping %u queued command(s): %s", dropped.size(), why);
     for (CommandEntry& e: dropped) {
         if (loggerCallback)
