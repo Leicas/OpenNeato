@@ -46,6 +46,7 @@ private:
     Scheduler& scheduler;
     VacuulaInstaller& vacuulaMgr;
 
+    void registerCrossSiteGuard();
     void registerApiRoutes();
     void registerVacuulaRoutes();
     void registerManualRoutes();

@@ -132,6 +132,11 @@ function readLocale(fileName, directory = localesDir) {
     return { fileName, filePath, json: JSON.parse(fs.readFileSync(filePath, "utf8")) };
 }
 
+// Lint messages are user-facing and should read the same on every OS, so always use forward slashes.
+function displayPath(root, filePath) {
+    return path.relative(root, filePath).split(path.sep).join("/");
+}
+
 function checkLocaleAlignment(directory = localesDir, root = projectRoot) {
     if (!fs.existsSync(directory)) return [];
 
@@ -143,7 +148,8 @@ function checkLocaleAlignment(directory = localesDir, root = projectRoot) {
 
     const locales = localeFiles.map((fileName) => {
         const locale = readLocale(fileName, directory);
-        const keys = Object.keys(locale.json);
+        // "<other>|<category>" plural keys are per-locale (e.g. Czech "|few"); only base keys must stay aligned
+        const keys = Object.keys(locale.json).filter((key) => !key.includes("|"));
         return { ...locale, keys, keySet: new Set(keys) };
     });
     const messages = [];
@@ -157,10 +163,7 @@ function checkLocaleAlignment(directory = localesDir, root = projectRoot) {
 
             if (onlyLeft.length > 0 || onlyRight.length > 0) {
                 messages.push(
-                    `${path.relative(root, left.filePath)} and ${path.relative(
-                        root,
-                        right.filePath,
-                    )} do not have the same locale keys: ` +
+                    `${displayPath(root, left.filePath)} and ${displayPath(root, right.filePath)} do not have the same locale keys: ` +
                         `${onlyLeft.length} only in ${left.fileName}, ${onlyRight.length} only in ${right.fileName}.`,
                 );
                 for (const key of onlyLeft) {
@@ -176,7 +179,7 @@ function checkLocaleAlignment(directory = localesDir, root = projectRoot) {
             if (!mismatch) continue;
 
             messages.push(
-                `${path.relative(root, left.filePath)} and ${path.relative(root, right.filePath)} key order is not aligned: ` +
+                `${displayPath(root, left.filePath)} and ${displayPath(root, right.filePath)} key order is not aligned: ` +
                     `entry ${mismatch.index + 1} is ${JSON.stringify(mismatch.actual)} in ${left.fileName}, ` +
                     `${JSON.stringify(mismatch.expected)} in ${right.fileName}.`,
             );
